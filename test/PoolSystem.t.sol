@@ -185,6 +185,39 @@ contract PoolSystemTest is Test {
         assertGt(baseToken.balanceOf(address(vault)), (amountIn * DEV_FEE) / 100_000);
     }
 
+    function test_sellCannotLeaveBelowMinimumSupply() public {
+        uint256 minimum = bull.MINIMUM_SUPPLY();
+        bull.sell(bull.totalSupply() - minimum);
+        assertEq(bull.totalSupply(), minimum);
+
+        vm.expectRevert(Coin.SupplyBelowMinimum.selector);
+        bull.sell(1);
+    }
+
+    function test_minimumSupplyPreventsDustSideAttack() public {
+        uint256 minimum = bear.MINIMUM_SUPPLY();
+        bear.sell(bear.totalSupply() - minimum);
+        assertEq(bear.totalSupply(), minimum);
+
+        address alice = makeAddr("alice");
+        address bob = makeAddr("bob");
+        baseToken.mint(alice, 1_000e18);
+        baseToken.mint(bob, 1e18);
+
+        vm.startPrank(alice);
+        baseToken.approve(address(bull), type(uint256).max);
+        bull.buy(alice, 1_000e18);
+        vm.stopPrank();
+
+        vm.startPrank(bob);
+        baseToken.approve(address(bear), type(uint256).max);
+        uint256 coins = bear.buy(bob, 1e18);
+        uint256 out = bear.sell(coins);
+        vm.stopPrank();
+
+        assertLt(out, 1e18);
+    }
+
     function test_karmaCanBeCreatedForPoolAndSetAsOracle() public {
         KarmaAdapterFactory karmaFactory = new KarmaAdapterFactory();
         address karmaAddress = karmaFactory.createKarma(address(pool), 0, 0, "Karma");
