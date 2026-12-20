@@ -32,6 +32,8 @@ struct PredictionPoolConfig {
     uint256 initialDeposit;
 }
 
+/// @notice PredictionPool manages bull and bear coins for an underlying baseToken.
+/// @dev baseToken must be a standard ERC-20 token with exact-transfer semantics. Fee-on-transfer and rebasing tokens are not supported.
 contract PredictionPool is Ownable2Step {
     using SafeERC20 for IERC20;
 
@@ -60,6 +62,7 @@ contract PredictionPool is Ownable2Step {
     error OnlyFactory();
     error PoolAlreadyInitialized();
     error InitialDepositMismatch();
+    error FeeOnTransferNotSupported();
 
     event OracleUpdated(address indexed previousOracle, address indexed newOracle);
     event PoolInitialized(
@@ -111,44 +114,46 @@ contract PredictionPool is Ownable2Step {
         devFee = config.devFee;
         expectedInitialDeposit = config.initialDeposit;
 
-        uint256 initialPrice = IOracle(config.oracle).readValue();
-        previousPrice = initialPrice == 0 ? 1e18 : initialPrice;
+        // 0 means no baseline yet: rebalance() adopts the first non-zero price.
+        previousPrice = IOracle(config.oracle).readValue();
 
         bullCoin = Coin(
-            ICoinFactory(config.coinFactory).createCoin(
-                abi.encode(
-                    CoinConfig({
-                        name: config.bullName,
-                        symbol: config.bullSymbol,
-                        asset: config.baseToken,
-                        vaultCreator: config.vaultCreator,
-                        predictionPool: address(this),
-                        accumulatorVault: config.accumulatorVault,
-                        mintFee: config.mintFee,
-                        burnFee: config.burnFee,
-                        creatorFee: config.creatorFee,
-                        devFee: config.devFee
-                    })
+            ICoinFactory(config.coinFactory)
+                .createCoin(
+                    abi.encode(
+                        CoinConfig({
+                            name: config.bullName,
+                            symbol: config.bullSymbol,
+                            asset: config.baseToken,
+                            vaultCreator: config.vaultCreator,
+                            predictionPool: address(this),
+                            accumulatorVault: config.accumulatorVault,
+                            mintFee: config.mintFee,
+                            burnFee: config.burnFee,
+                            creatorFee: config.creatorFee,
+                            devFee: config.devFee
+                        })
+                    )
                 )
-            )
         );
         bearCoin = Coin(
-            ICoinFactory(config.coinFactory).createCoin(
-                abi.encode(
-                    CoinConfig({
-                        name: config.bearName,
-                        symbol: config.bearSymbol,
-                        asset: config.baseToken,
-                        vaultCreator: config.vaultCreator,
-                        predictionPool: address(this),
-                        accumulatorVault: config.accumulatorVault,
-                        mintFee: config.mintFee,
-                        burnFee: config.burnFee,
-                        creatorFee: config.creatorFee,
-                        devFee: config.devFee
-                    })
+            ICoinFactory(config.coinFactory)
+                .createCoin(
+                    abi.encode(
+                        CoinConfig({
+                            name: config.bearName,
+                            symbol: config.bearSymbol,
+                            asset: config.baseToken,
+                            vaultCreator: config.vaultCreator,
+                            predictionPool: address(this),
+                            accumulatorVault: config.accumulatorVault,
+                            mintFee: config.mintFee,
+                            burnFee: config.burnFee,
+                            creatorFee: config.creatorFee,
+                            devFee: config.devFee
+                        })
+                    )
                 )
-            )
         );
         bullCoin.setOtherCoin(address(bearCoin));
         bearCoin.setOtherCoin(address(bullCoin));
@@ -163,9 +168,21 @@ contract PredictionPool is Ownable2Step {
         uint256 bullDeposit = initialDeposit_ / 2;
         uint256 bearDeposit = initialDeposit_ - bullDeposit;
         if (initialDeposit_ > 0) {
+            uint256 balBefore = baseToken.balanceOf(address(this));
             baseToken.safeTransferFrom(msg.sender, address(this), initialDeposit_);
+            if (baseToken.balanceOf(address(this)) - balBefore != initialDeposit_) {
+                revert FeeOnTransferNotSupported();
+            }
+            uint256 bullBefore = baseToken.balanceOf(address(bullCoin));
             baseToken.safeTransfer(address(bullCoin), bullDeposit);
+            if (baseToken.balanceOf(address(bullCoin)) - bullBefore != bullDeposit) {
+                revert FeeOnTransferNotSupported();
+            }
+            uint256 bearBefore = baseToken.balanceOf(address(bearCoin));
             baseToken.safeTransfer(address(bearCoin), bearDeposit);
+            if (baseToken.balanceOf(address(bearCoin)) - bearBefore != bearDeposit) {
+                revert FeeOnTransferNotSupported();
+            }
 
             uint8 decimals_ = IERC20Metadata(address(baseToken)).decimals();
             uint256 scale = 10 ** (18 - decimals_);
@@ -183,7 +200,8 @@ contract PredictionPool is Ownable2Step {
         address previousOracle = address(oracle);
         oracle = IOracle(newOracle);
         uint256 currentPrice = IOracle(newOracle).readValue();
-        if (currentPrice > 0) previousPrice = currentPrice;
+        // A different oracle must not inherit the old oracle's price as its baseline.
+        if (currentPrice > 0 || newOracle != previousOracle) previousPrice = currentPrice;
         emit OracleUpdated(previousOracle, newOracle);
     }
 
@@ -212,6 +230,9 @@ contract PredictionPool is Ownable2Step {
         if (denominator == 0) return;
 
         uint256 bullTarget = Math.mulDiv(totalReserves, adjustedBull, denominator);
+        // A side left with 0 reserve gets 0 from every later rebalance, so keep 1 wei.
+        if (bullTarget == 0 && bullBefore > 0) bullTarget = 1;
+        else if (bullTarget == totalReserves && bearBefore > 0) bullTarget = totalReserves - 1;
         uint256 transferAmount;
         bool toBull = bullTarget > bullBefore;
         if (toBull) {
@@ -226,6 +247,14 @@ contract PredictionPool is Ownable2Step {
             newPrice > oldPrice ? newPrice - oldPrice : oldPrice - newPrice, 10_000, oldPrice
         );
         previousPrice = newPrice;
+
+        // Since baseToken is restricted to exact-transfer tokens, post-transfer reserves
+        // match the arithmetic delta exactly without redundant external balanceOf staticcalls.
+        uint256 bullReservesAfter =
+            toBull ? bullBefore + transferAmount : bullBefore - transferAmount;
+        uint256 bearReservesAfter =
+            toBull ? bearBefore - transferAmount : bearBefore + transferAmount;
+
         emit Rebalanced(
             msg.sender,
             block.number,
@@ -234,8 +263,8 @@ contract PredictionPool is Ownable2Step {
             percentChange,
             bullBefore,
             bearBefore,
-            baseToken.balanceOf(address(bullCoin)),
-            baseToken.balanceOf(address(bearCoin)),
+            bullReservesAfter,
+            bearReservesAfter,
             transferAmount,
             toBull,
             block.timestamp
@@ -277,7 +306,8 @@ contract PredictionPool is Ownable2Step {
     function _checkOracle(address oracle_) internal view {
         if (oracle_ == address(0) || oracle_.code.length == 0) revert InvalidOracle();
         try IOracle(oracle_).readValue() returns (uint256) { }
-        catch { revert InvalidOracle(); }
+        catch {
+            revert InvalidOracle();
+        }
     }
-
 }
